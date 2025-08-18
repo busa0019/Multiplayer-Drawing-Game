@@ -1,6 +1,17 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { io } from 'socket.io-client';
 import DrawingCanvas from './components/DrawingCanvas';
+import { playSound, stopSound } from './utils/sound';
+
+// Create a reference to the sounds object
+const sounds = {
+  correct: new Audio('/sounds/correct.mp3'),
+  start: new Audio('/sounds/start.mp3'),
+  timer: new Audio('/sounds/timer.mp3'),
+  draw: new Audio('/sounds/draw.mp3'),
+  brush: new Audio('/sounds/brush-change.mp3'),
+  select: new Audio('/sounds/word-select.mp3')
+};
 
 function App() {
   const [socket, setSocket] = useState(null);
@@ -12,6 +23,7 @@ function App() {
   const [showJoinForm, setShowJoinForm] = useState(false);
   const [error, setError] = useState('');
   const [word, setWord] = useState('');
+  const [wordOptions, setWordOptions] = useState([]);
   const [messages, setMessages] = useState([]);
   const [guess, setGuess] = useState('');
   const [chatMessage, setChatMessage] = useState('');
@@ -21,10 +33,22 @@ function App() {
   const [maxRounds, setMaxRounds] = useState(5);
   const [winner, setWinner] = useState(null);
   const [isTie, setIsTie] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [volume, setVolume] = useState(0.5);
   const socketRef = useRef(null);
 
+  // Update volume for all sounds
   useEffect(() => {
-    const newSocket = io('http://localhost:5000');
+    Object.values(sounds).forEach(sound => {
+      if (sound) {
+        sound.volume = volume;
+      }
+    });
+  }, [volume]);
+
+  useEffect(() => {
+    // const newSocket = io('http://localhost:5000');
+    const newSocket = io(process.env.REACT_APP_API_URL || 'http://localhost:5000');
     socketRef.current = newSocket;
     setSocket(newSocket);
     
@@ -38,7 +62,8 @@ function App() {
       console.log('Game state update:', data);
       setPlayers(data.players);
       setIsDrawer(data.drawer === newSocket.id);
-      setWord(data.drawer === newSocket.id ? data.word : '');
+      setWord(data.word || '');
+      setWordOptions(data.wordOptions || []);
       setGameState(data.gameState);
       if (data.round) setRound(data.round);
       if (data.maxRounds) setMaxRounds(data.maxRounds);
@@ -86,6 +111,38 @@ function App() {
     return () => newSocket.disconnect();
   }, []);
 
+  // Sound effects triggers
+  useEffect(() => {
+    if (gameState === 'drawing') {
+      if (soundEnabled) playSound('start');
+    }
+  }, [gameState, soundEnabled]);
+
+  useEffect(() => {
+    if (gameState === 'drawing') {
+      if (timer <= 10 && timer > 0 && soundEnabled) {
+        playSound('timer');
+      } else {
+        stopSound('timer');
+      }
+    }
+    
+    return () => stopSound('timer');
+  }, [timer, gameState, soundEnabled]);
+
+  useEffect(() => {
+    const lastMessage = messages[messages.length - 1];
+    if (lastMessage && lastMessage.type === 'success' && soundEnabled) {
+      playSound('correct');
+    }
+  }, [messages, soundEnabled]);
+
+  useEffect(() => {
+    if (isDrawer && word && soundEnabled) {
+      playSound('select');
+    }
+  }, [word, isDrawer, soundEnabled]);
+
   const createRoom = () => {
     if (!username.trim()) return;
     socket.emit('create_room', username);
@@ -99,6 +156,10 @@ function App() {
   const startGame = () => {
     console.log('Starting game for room:', roomId);
     socket.emit('start_game', roomId);
+  };
+
+  const selectWord = (word) => {
+    socket.emit('select_word', { roomId, word });
   };
 
   const submitGuess = (e) => {
@@ -124,6 +185,24 @@ function App() {
 
   return (
     <div className="app">
+      <div className="sound-controls">
+        <button 
+          className="sound-toggle"
+          onClick={() => setSoundEnabled(!soundEnabled)}
+        >
+          {soundEnabled ? '🔊' : '🔇'}
+        </button>
+        <input
+          type="range"
+          min="0"
+          max="1"
+          step="0.1"
+          value={volume}
+          onChange={(e) => setVolume(parseFloat(e.target.value))}
+          className="volume-slider"
+        />
+      </div>
+      
       {!roomId ? (
         <div className="lobby">
           <h1>🎨 Multiplayer Drawing Game</h1>
@@ -241,18 +320,36 @@ function App() {
               </div>
               
               {isDrawer && (
-                <div className="word-display">
-                  <h4>Your word to draw:</h4>
-                  <div className="word">{word}</div>
+                <div className="word-selection">
+                  <h4>Choose a word to draw:</h4>
+                  
+                  {word ? (
+                    <div className="word-display">
+                      <div className="word">{word}</div>
+                      <p>Get ready to draw!</p>
+                    </div>
+                  ) : (
+                    <div className="word-options">
+                      {wordOptions.map((option, index) => (
+                        <div 
+                          key={index} 
+                          className="word-option"
+                          onClick={() => selectWord(option)}
+                        >
+                          {option}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   
                   <div className="game-controls">
                     <button 
                       onClick={startGame} 
                       className="start-btn"
-                      disabled={players.length < 2}
+                      disabled={!word || players.length < 2}
                     >
                       {players.length > 1 
-                        ? "Start Game" 
+                        ? "Start Drawing" 
                         : "Waiting for players..."}
                     </button>
                   </div>
@@ -261,7 +358,7 @@ function App() {
               
               {!isDrawer && players.length > 1 && (
                 <div className="status-message">
-                  <p>Waiting for the drawer to start the game...</p>
+                  <p>Waiting for the drawer to select a word and start the game...</p>
                 </div>
               )}
             </div>
@@ -271,6 +368,7 @@ function App() {
                 socket={socketRef.current} 
                 roomId={roomId} 
                 isDrawer={isDrawer} 
+                soundEnabled={soundEnabled}
               />
               
               <div className="game-sidebar">
@@ -289,7 +387,10 @@ function App() {
                 <div className="game-chat">
                   <div className="messages">
                     {messages.map((msg, index) => (
-                      <div key={index} className={`message ${msg.type}`}>
+                      <div 
+                        key={index} 
+                        className={`message ${msg.type} ${msg.username && socketRef.current?.id === players.find(p => p.username === msg.username)?.id ? 'self' : ''}`}
+                      >
                         {msg.type === 'chat' ? (
                           <><strong>{msg.username}:</strong> {msg.text}</>
                         ) : (

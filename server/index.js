@@ -10,9 +10,13 @@ app.use(cors());
 const server = http.createServer(app);
 
 // Connect to MongoDB
-mongoose.connect(process.env.MONGO_URI || 'mongodb://localhost:27017/drawing-game')
-  .then(() => console.log('MongoDB connected'))
-  .catch(err => console.error('MongoDB connection error:', err));
+const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/drawing-game';
+mongoose.connect(MONGO_URI, {
+  useNewUrlParser: true,
+  useUnifiedTopology: true
+})
+  .then(() => console.log('✅ MongoDB connected'))
+  .catch(err => console.error('❌ MongoDB connection error:', err));
 
 // Word list
 const WORDS = [
@@ -25,11 +29,23 @@ const WORDS = [
 // Game configuration
 const MAX_ROUNDS = 5; // Configurable round limit
 
+// Get allowed origins from environment
+const allowedOrigins = process.env.CORS_ORIGIN 
+  ? process.env.CORS_ORIGIN.split(',') 
+  : ['http://localhost:3000'];
+
 // Socket.io setup
 const io = socketio(server, {
   cors: {
-    origin: "http://localhost:3000",
-    methods: ["GET", "POST"]
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+      } else {
+        callback(new Error('Not allowed by CORS'));
+      }
+    },
+    methods: ["GET", "POST"],
+    credentials: true
   }
 });
 
@@ -45,12 +61,18 @@ io.on('connection', (socket) => {
     const roomId = Math.random().toString(36).substring(2, 8).toUpperCase();
     socket.join(roomId);
     
+    // Generate 3 word options
+    const wordOptions = [];
+    for (let i = 0; i < 3; i++) {
+      wordOptions.push(WORDS[Math.floor(Math.random() * WORDS.length)]);
+    }
+    
     // Initialize room
-    const word = WORDS[Math.floor(Math.random() * WORDS.length)];
     rooms.set(roomId, {
       players: [{ id: socket.id, username, score: 0 }],
       drawer: socket.id,
-      word,
+      word: null, // Will be set when selected
+      wordOptions,
       currentRound: 1,
       maxRounds: MAX_ROUNDS,
       timer: 0,
@@ -58,7 +80,7 @@ io.on('connection', (socket) => {
       gameState: 'lobby' // lobby, drawing, ended
     });
     
-    console.log(`Room created: ${roomId} by ${username}. Drawer: ${socket.id}. Word: ${word}`);
+    console.log(`Room created: ${roomId} by ${username}. Drawer: ${socket.id}. Word options: ${wordOptions.join(', ')}`);
     
     // Send game state to all players in the room
     emitGameState(roomId);
@@ -93,6 +115,7 @@ io.on('connection', (socket) => {
   socket.on('start_game', (roomId) => {
     const room = rooms.get(roomId);
     if (!room || room.gameState !== 'lobby') return;
+    if (!room.word) return; // Can't start without word
     
     room.gameState = 'drawing';
     
@@ -110,13 +133,26 @@ io.on('connection', (socket) => {
     
     // Notify all players
     emitGameState(roomId);
-    console.log(`Game started in ${roomId} by ${socket.id}`);
+    console.log(`Game started in ${roomId} by ${socket.id} with word: ${room.word}`);
   });
   
   // Handle drawing events
   socket.on('draw', (data) => {
+    // Add default values for brush properties
+    const drawingData = {
+      ...data,
+      opacity: data.opacity || 100,
+      brushType: data.brushType || 'pencil'
+    };
+    
     // Broadcast to all other clients in the room
-    socket.to(data.room).emit('drawing', data);
+    socket.to(data.room).emit('drawing', drawingData);
+  });
+  
+  // Handle canvas clear events
+  socket.on('clear_canvas', (data) => {
+    // Broadcast to all other clients in the room
+    socket.to(data.room).emit('clear_canvas', data);
   });
   
   // Handle guess submission
@@ -130,6 +166,9 @@ io.on('connection', (socket) => {
     
     // Check if the guess is correct
     if (guess.toLowerCase() === room.word.toLowerCase()) {
+      // Store the correct word before ending the round
+      const correctWord = room.word;
+      
       // Award points
       player.score += 10;
       
@@ -139,13 +178,34 @@ io.on('connection', (socket) => {
       // Notify players
       io.to(roomId).emit('game_message', {
         type: 'success',
-        text: `${player.username} guessed correctly! The word was: ${room.word}`
+        text: `${player.username} guessed correctly! The word was: ${correctWord}`
       });
     } else {
       // Notify players of incorrect guess
       io.to(roomId).emit('game_message', {
         type: 'guess',
         text: `${player.username}: ${guess}`
+      });
+    }
+  });
+  
+  // Handle word selection
+  socket.on('select_word', ({ roomId, word }) => {
+    const room = rooms.get(roomId);
+    if (!room || room.gameState !== 'lobby') return;
+    if (socket.id !== room.drawer) return; // Only drawer can select
+    
+    // Validate word is in options
+    if (room.wordOptions.includes(word)) {
+      room.word = word;
+      console.log(`Drawer selected word: ${word} in room ${roomId}`);
+      
+      // Notify all players
+      emitGameState(roomId);
+      
+      io.to(roomId).emit('game_message', {
+        type: 'info',
+        text: 'Drawer has selected a word!'
       });
     }
   });
@@ -182,11 +242,15 @@ io.on('connection', (socket) => {
       player.score = 0;
     });
     
+    // Generate new word options
+    room.wordOptions = [];
+    for (let i = 0; i < 3; i++) {
+      room.wordOptions.push(WORDS[Math.floor(Math.random() * WORDS.length)]);
+    }
+    room.word = null;
+    
     // Select new drawer (first player)
     room.drawer = room.players[0].id;
-    
-    // Select new word
-    room.word = WORDS[Math.floor(Math.random() * WORDS.length)];
     
     // Clear any existing timer
     if (room.timerInterval) {
@@ -243,6 +307,7 @@ io.on('connection', (socket) => {
         players: room.players,
         drawer: room.drawer,
         word: player.id === room.drawer ? room.word : undefined,
+        wordOptions: player.id === room.drawer ? room.wordOptions : undefined,
         gameState: room.gameState,
         timer: room.timer,
         round: room.currentRound,
@@ -294,8 +359,13 @@ io.on('connection', (socket) => {
     const nextDrawerIndex = (currentDrawerIndex + 1) % room.players.length;
     room.drawer = room.players[nextDrawerIndex].id;
     
-    // Select new word
-    room.word = WORDS[Math.floor(Math.random() * WORDS.length)];
+    // Generate new word options
+    room.wordOptions = [];
+    for (let i = 0; i < 3; i++) {
+      room.wordOptions.push(WORDS[Math.floor(Math.random() * WORDS.length)]);
+    }
+    room.word = null;
+    
     room.currentRound++;
     
     // Reset game state
@@ -310,12 +380,14 @@ io.on('connection', (socket) => {
       text: `Round ended! ${room.players[nextDrawerIndex].username} will draw next`
     });
     
-    console.log(`Round ended in ${roomId}. New drawer: ${room.drawer}. New word: ${room.word}`);
+    console.log(`Round ended in ${roomId}. New drawer: ${room.drawer}. New words: ${room.wordOptions.join(', ')}`);
   }
 });
 
 // Start server
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => {
-  console.log(`🎮 Server running on port ${PORT}`);
+  console.log(`🚀 Server running on port ${PORT}`);
+  console.log(`🌐 Allowed origins: ${allowedOrigins.join(', ')}`);
+  console.log(`🔗 MongoDB connected to: ${MONGO_URI.split('@')[1]?.split('/')[0] || MONGO_URI}`);
 });
